@@ -7,6 +7,8 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+SCRIPT_PATH="$SCRIPT_DIR/$(basename "$0")"
+ORIG_ARGS=("$@")   # kept for the one-time --fallback-model re-run
 SCHEMA_FILE="$SCRIPT_DIR/findings.schema.json"
 
 usage() {
@@ -31,6 +33,9 @@ Options:
   --no-schema            prose output instead of schema-constrained JSON
   --out-dir <dir>        where to write outputs (default: ${XDG_CACHE_HOME:-~/.cache}/second-opinion)
   --timeout <sec>        kill codex after <sec> seconds (default: 900; 0 disables)
+  --capacity-stall <sec> stop early when the last Codex event is "model is at capacity" and
+                         nothing new arrives for <sec> seconds (default: 120; 0 disables); exit 6
+  --fallback-model <m>   after such a capacity stop, re-run once with --model <m>
   --resume <thread-id>   continue a previous review thread; --focus is the message (required)
   --dry-run              print the composed command and the prompt path; do not run codex
   --quiet                do not print live progress lines ([codex <label> mm:ss] ...) to stderr
@@ -39,7 +44,8 @@ Options:
 Stdout on completion: json:, markdown:, events:, log:, prompt:, thread_id:, exit: lines,
 a blank line, then the review body. Exit code: 0 ok, 2 bad arguments, 3 output failed
 the schema check, 5 nothing to review (--uncommitted on a clean tree, or no changes
-in <branch>...HEAD; codex is not run), 130/143 interrupted (SIGINT/SIGTERM),
+in <branch>...HEAD; codex is not run), 6 the model was at capacity (stopped early),
+130/143 interrupted (SIGINT/SIGTERM),
 otherwise the codex exit code (124 on timeout).
 EOF
 }
@@ -67,6 +73,8 @@ TIMEOUT=900
 RESUME=""
 DRY_RUN=0
 QUIET=0
+CAPACITY_STALL=120
+FALLBACK_MODEL=""
 
 set_scope() {
   if [ -n "$SCOPE" ] && [ "$SCOPE" != "$1" ]; then
@@ -99,6 +107,8 @@ while [ $# -gt 0 ]; do
     --resume) need_val "$1" $#; RESUME="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --quiet) QUIET=1; shift ;;
+    --capacity-stall) need_val "$1" $#; CAPACITY_STALL="$2"; shift 2 ;;
+    --fallback-model) need_val "$1" $#; FALLBACK_MODEL="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     --) shift; break ;;
     -*) die "unknown option: $1 (see --help)" ;;
@@ -114,6 +124,9 @@ case "$EFFORT" in
 esac
 case "$TIMEOUT" in
   ''|*[!0-9]*) die "--timeout must be a non-negative integer (seconds), got '$TIMEOUT'" ;;
+esac
+case "$CAPACITY_STALL" in
+  ''|*[!0-9]*) die "--capacity-stall must be a non-negative integer (seconds), got '$CAPACITY_STALL'" ;;
 esac
 
 if [ -n "$RESUME" ]; then
@@ -514,10 +527,58 @@ if [ "$QUIET" = 0 ] && [ -f "$PROGRESS_PY" ]; then
   python3 "$PROGRESS_PY" --file "$OUT_EVENTS" --label "$LABEL" --start "$START_EPOCH" --pid "$CODEX_PID" &
   FOLLOW_PID=$!
 fi
+# Capacity watchdog. When the provider reports "Selected model is at capacity",
+# codex retries a few times and may then sit silent until the time limit (seen:
+# 20+ minutes). Stop early when the LAST event is such an error and the events
+# file has not grown for $CAPACITY_STALL seconds.
+capacity_stalled() {
+  local last mtime now
+  [ -s "$OUT_EVENTS" ] || return 1
+  last="$(tail -n 1 "$OUT_EVENTS" 2>/dev/null)" || return 1
+  case "$last" in *'"type":"error"'*) ;; *) return 1 ;; esac
+  printf '%s' "$last" | grep -qi 'at capacity' || return 1
+  mtime="$(date -r "$OUT_EVENTS" +%s 2>/dev/null)" || return 1
+  now="$(date +%s)"
+  [ $((now - mtime)) -ge "$CAPACITY_STALL" ]
+}
+CAPACITY_ABORT=0
+while kill -0 "$CODEX_PID" 2>/dev/null; do
+  if [ "$CAPACITY_STALL" != 0 ] && capacity_stalled; then
+    CAPACITY_ABORT=1
+    kill -TERM "$CODEX_PID" 2>/dev/null
+    break
+  fi
+  sleep 1
+done
 wait "$CODEX_PID"
 CODEX_EXIT=$?
 if [ -n "$FOLLOW_PID" ]; then wait "$FOLLOW_PID" 2>/dev/null; fi
 trap - INT TERM HUP
+if [ "$CAPACITY_ABORT" = 1 ]; then
+  note "stopped: the model is at capacity (no progress for ${CAPACITY_STALL}s after a capacity error); partial outputs: $BASE_NAME.*"
+  if [ -n "$FALLBACK_MODEL" ] && [ "$FALLBACK_MODEL" != "$MODEL" ]; then
+    # Re-run once with the fallback model; drop --fallback-model so it cannot loop.
+    NEW_ARGS=()
+    skip=0
+    for a in ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}; do
+      if [ "$skip" = 1 ]; then skip=0; continue; fi
+      if [ "$a" = "--fallback-model" ]; then skip=1; continue; fi
+      NEW_ARGS+=("$a")
+    done
+    NEW_ARGS+=(--model "$FALLBACK_MODEL")
+    note "retrying once with --model $FALLBACK_MODEL"
+    exec bash "$SCRIPT_PATH" "${NEW_ARGS[@]}"
+  fi
+  printf 'events: %s
+' "$OUT_EVENTS"
+  printf 'log: %s
+' "$OUT_LOG"
+  printf 'exit: 6
+
+'
+  note "retry later, or pass --model <another model> (or --fallback-model <m> to do it automatically)"
+  exit 6
+fi
 set -e
 
 extract_thread_id() {
