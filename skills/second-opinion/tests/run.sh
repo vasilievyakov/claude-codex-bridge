@@ -92,6 +92,21 @@ if [ -n "${FAKE_CODEX_SLEEP:-}" ]; then
   printf '%s\n' "$$" > "$FAKE_CODEX_PIDFILE"
   exec sleep "$FAKE_CODEX_SLEEP"
 fi
+# FAKE_CODEX_CAPACITY=1: emit a capacity error event and hang (like the real CLI
+# when the provider is overloaded), unless argv contains "-m $FAKE_CODEX_OK_MODEL".
+if [ -n "${FAKE_CODEX_CAPACITY:-}" ]; then
+  okm=0; prev=""
+  for a in "$@"; do
+    if [ "$prev" = "-m" ] && [ -n "${FAKE_CODEX_OK_MODEL:-}" ] && [ "$a" = "$FAKE_CODEX_OK_MODEL" ]; then okm=1; fi
+    prev="$a"
+  done
+  if [ "$okm" = 0 ]; then
+    printf '%s\n' '{"type":"thread.started","thread_id":"thr_cap"}'
+    printf '%s\n' '{"type":"error","message":"Reconnecting... 2/5 (Selected model is at capacity. Please try a different model.)"}'
+    [ -n "${FAKE_CODEX_PIDFILE:-}" ] && printf '%s\n' "$$" > "$FAKE_CODEX_PIDFILE"
+    exec sleep 60
+  fi
+fi
 out=""
 schema=0
 prev=""
@@ -481,6 +496,27 @@ for sig in INT TERM; do
     fail "s: SIG$sig fake codex started"
   fi
 done
+
+# --- capacity: stop early (exit 6) and optional fallback model -------------------
+PIDF="$TMP/cap.fakepid"
+t0=$(date +%s)
+out="$(cd "$REPO" && FAKE_CODEX_ARGS="$TMP/cap.args" FAKE_CODEX_CAPACITY=1 FAKE_CODEX_PIDFILE="$PIDF" \
+  bash "$SCRIPT" --uncommitted --label cap --capacity-stall 2 --out-dir "$OUT" 2>"$TMP/cap.stderr")"
+rc=$?
+t1=$(date +%s)
+assert_eq "cap: capacity stall exits 6" "$rc" "6"
+if [ $((t1 - t0)) -lt 20 ]; then pass "cap: stops long before the timeout"; else fail "cap: took $((t1 - t0))s"; fi
+assert_file_contains "cap: says at capacity" "$TMP/cap.stderr" "at capacity"
+assert_contains "cap: prints exit 6" "$out" "exit: 6"
+if [ -f "$PIDF" ] && gone "$(cat "$PIDF")"; then pass "cap: fake codex stopped"; else fail "cap: fake codex stopped"; fi
+
+out="$(cd "$REPO" && FAKE_CODEX_ARGS="$TMP/capfb.args" FAKE_CODEX_CAPACITY=1 FAKE_CODEX_OK_MODEL=alt-model FAKE_CODEX_PIDFILE="$TMP/capfb.fakepid" \
+  bash "$SCRIPT" --uncommitted --label capfb --capacity-stall 2 --fallback-model alt-model --out-dir "$OUT" 2>"$TMP/capfb.stderr")"
+rc=$?
+assert_eq "cap: fallback model run succeeds" "$rc" "0"
+assert_line "cap: fallback passes -m" "$TMP/capfb.args" "alt-model"
+assert_no_line "cap: fallback flag not passed to codex" "$TMP/capfb.args" "--fallback-model"
+assert_file_contains "cap: says retrying" "$TMP/capfb.stderr" "retrying once with --model alt-model"
 
 # --- summary ---------------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"

@@ -117,7 +117,7 @@ Runtime output never lands in your project: `~/.cache/second-opinion/` and `~/.c
 ## When something goes wrong
 
 - The script prints `exit:` and `log:` paths. Read the log first; the progress lines usually show the cause already (a rejected model, a login problem, a failing command).
-- Exit codes: 2 wrong arguments; 3 Codex answered outside the format, the raw answer is at the `json:` path; 4 (worker) branch or worktree already exists, change the label or clean up; 5 (review) nothing to review, the diff is empty; 124 time limit; 130 and 143 interrupted, Codex was stopped too.
+- Exit codes: 2 wrong arguments; 3 Codex answered outside the format, the raw answer is at the `json:` path; 4 (worker) branch or worktree already exists, change the label or clean up; 5 (review) nothing to review, the diff is empty; 6 (review) the model was at capacity and the run was stopped early, retry later or pass `--model`/`--fallback-model`; 124 time limit; 130 and 143 interrupted, Codex was stopped too.
 - `--dry-run` prints the exact Codex command and the prompt file without running anything.
 - Codex sees only what it is given: the task, the focus, the files to read, and `~/.agents/AGENTS.md`. It does not read your `~/.claude/CLAUDE.md`; a project `CLAUDE.md` only when the project has no `AGENTS.md` (install step 5 turns this fallback on). If it "did not know" something, put it into the focus or the task.
 - Codex fails on the very first request: check the model in `~/.codex/config.toml`; the account you logged in with has to support it.
